@@ -17,9 +17,66 @@ ENCODERS = {
     "h264 nvenc": ("h264_nvenc", {"preset": "p5", "tune": "hq", "rc": "vbr", "cq": "17", "b": "0"}),
     "h264": ("libx264", {"crf": "14", "preset": "medium"}),
 }
+# the option each encoder takes its quality level from (lower = better)
+QUALITY_OPTION = {"hevc_nvenc": "cq", "h264_nvenc": "cq", "libx264": "crf"}
 
 
-def pick_encoder(choice, width, height, fps):
+def pixel_format(codec, ten_bit):
+    """The YUV layout handed to the encoder, so it takes the frames as they are: NV12 / P010 (10-bit, HEVC only) for
+    NVENC, planar 4:2:0 for x264."""
+    if codec == "libx264":
+        return "yuv420p"
+    return "p010le" if ten_bit and codec == "hevc_nvenc" else "nv12"
+
+
+def encoder_options(codec, options, quality):
+    """The encoder's options, with its quality level replaced when quality > 0."""
+    options = dict(options)
+    if quality > 0 and codec in QUALITY_OPTION:
+        options[QUALITY_OPTION[codec]] = str(int(quality))
+    return options
+
+
+def rgb_to_yuv420(frames, layout):
+    """uint8 RGB frames [n, H, W, 3] (any device, H and W even) -> uint8 [n, bytes]: BT.709 limited-range 4:2:0 as
+    NV12, P010LE (10-bit in the top bits of little-endian 16-bit words) or planar yuv420p, planes in order."""
+    r, g, b = frames.float().div_(255.0).unbind(-1)
+    y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    cb = torch.nn.functional.avg_pool2d(((b - y) / 1.8556).unsqueeze(1), 2).squeeze(1)  # 2x2 average for 4:2:0
+    cr = torch.nn.functional.avg_pool2d(((r - y) / 1.5748).unsqueeze(1), 2).squeeze(1)
+    n = frames.shape[0]
+    if layout == "p010le":
+        y_q = (64 + 876 * y).round_().clamp_(0, 1023).to(torch.int32)
+        uv = torch.stack(((512 + 896 * cb).round_().clamp_(0, 1023), (512 + 896 * cr).round_().clamp_(0, 1023)), -1)
+        words = torch.cat((y_q.reshape(n, -1), uv.to(torch.int32).reshape(n, -1)), 1) << 6
+        return torch.stack(((words & 0xFF).to(torch.uint8), (words >> 8).to(torch.uint8)), -1).reshape(n, -1)
+    y_q = (16 + 219 * y).round_().clamp_(0, 255).to(torch.uint8)
+    cb_q = (128 + 224 * cb).round_().clamp_(0, 255).to(torch.uint8)
+    cr_q = (128 + 224 * cr).round_().clamp_(0, 255).to(torch.uint8)
+    if layout == "yuv420p":
+        return torch.cat((y_q.reshape(n, -1), cb_q.reshape(n, -1), cr_q.reshape(n, -1)), 1)
+    return torch.cat((y_q.reshape(n, -1), torch.stack((cb_q, cr_q), -1).reshape(n, -1)), 1)  # nv12
+
+
+def plane_rows(layout, width, height):
+    """(rows, bytes per row) of each plane of a frame in this layout."""
+    if layout == "p010le":
+        return [(height, width * 2), (height // 2, width * 2)]
+    if layout == "yuv420p":
+        return [(height, width), (height // 2, width // 2), (height // 2, width // 2)]
+    return [(height, width), (height // 2, width)]  # nv12
+
+
+def frame_bytes(layout, width, height):
+    return sum(rows * size for rows, size in plane_rows(layout, width, height))
+
+
+def tag_bt709(context):
+    """Mark the stream BT.709 limited range (primaries, transfer, matrix), matching rgb_to_yuv420."""
+    context.color_primaries, context.color_trc, context.colorspace, context.color_range = 1, 1, 1, 1
+
+
+def pick_encoder(choice, width, height, fps, ten_bit=False):
     """The first encoder that opens at this size, from the choice down the fallback order (auto starts at the top):
     NVENC is missing without an NVIDIA GPU or in a PyAV build without it, and its H.264 stops at 4096 pixels a side."""
     names = list(ENCODERS)
@@ -27,7 +84,7 @@ def pick_encoder(choice, width, height, fps):
         codec, options = ENCODERS[name]
         try:
             context = av.CodecContext.create(codec, "w")
-            context.width, context.height, context.pix_fmt = width, height, "yuv420p"
+            context.width, context.height, context.pix_fmt = width, height, pixel_format(codec, ten_bit)
             context.framerate, context.time_base = fps, 1 / fps
             context.options = dict(options)
             context.open()  # released when dropped; PyAV has no close for a bare context
@@ -101,15 +158,23 @@ class FileFrames:
 
 
 class Writer:
-    """Encodes uint8 frames [n, H, W, 3] given on the GPU into an mp4. On CUDA the device-to-host copy runs on a side
-    stream into a pinned slot and a thread encodes it, so neither holds up the next block."""
+    """Encodes uint8 frames [n, H, W, 3] given on the GPU into an mp4. Each frame is converted to BT.709 YUV 4:2:0 in
+    the encoder's own layout on the GPU (NV12, 10-bit P010, or planar for x264), so the encoder takes it as is and no
+    CPU colour conversion runs; the stream is tagged BT.709. On CUDA the device-to-host copy runs on a side stream into
+    a pinned slot and a thread encodes it, so neither holds up the next block."""
 
-    def __init__(self, path, width, height, fps, encoder, device, audio=None, chunk=8, slots=3):
+    def __init__(self, path, width, height, fps, encoder, device, audio=None, ten_bit=False, quality=0, chunk=8, slots=3):
+        if width % 2 or height % 2:
+            raise ValueError(f"Kandinsky VSR: 4:2:0 output needs an even size, got {width}x{height}")
         codec, options = ENCODERS[encoder]
         self.path = path
+        self.width, self.height = width, height
+        self.layout = pixel_format(codec, ten_bit)
+        self.planes = plane_rows(self.layout, width, height)
         self.container = av.open(path, "w")
-        self.stream = self.container.add_stream(codec, rate=fps, options=dict(options))
-        self.stream.width, self.stream.height, self.stream.pix_fmt = width, height, "yuv420p"
+        self.stream = self.container.add_stream(codec, rate=fps, options=encoder_options(codec, options, quality))
+        self.stream.width, self.stream.height, self.stream.pix_fmt = width, height, self.layout
+        tag_bt709(self.stream.codec_context)
         # every stream before the first packet: the header is written then. audio = (samples [C, S] float32, rate)
         self.audio = audio
         if audio is not None:
@@ -117,7 +182,8 @@ class Writer:
         # open the encoder now: NVENC takes its VRAM at open, and by the first frame the models may have filled the card
         self.container.start_encoding()
         self.cuda = device.type == "cuda"
-        self.slots = [torch.empty((chunk, height, width, 3), dtype=torch.uint8, pin_memory=self.cuda) for _ in range(slots)]
+        size = frame_bytes(self.layout, width, height)
+        self.slots = [torch.empty((chunk, size), dtype=torch.uint8, pin_memory=self.cuda) for _ in range(slots)]
         self.free, self.work = queue.Queue(), queue.Queue()
         for i in range(slots):
             self.free.put(i)
@@ -131,19 +197,31 @@ class Writer:
             raise self.error
         slot = self.free.get()
         n = frames.shape[0]
+        # one frame at a time keeps the float scratch small on a card the models have filled
+        packed = torch.cat([rgb_to_yuv420(frames[i:i + 1], self.layout) for i in range(n)])
         if self.cuda:
             ready = torch.cuda.Event()
             ready.record()
             with torch.cuda.stream(self.copy_stream):
                 self.copy_stream.wait_event(ready)
-                self.slots[slot][:n].copy_(frames, non_blocking=True)
+                self.slots[slot][:n].copy_(packed, non_blocking=True)
                 done = torch.cuda.Event()
                 done.record(self.copy_stream)
-            frames.record_stream(self.copy_stream)
+            packed.record_stream(self.copy_stream)
         else:
-            self.slots[slot][:n].copy_(frames)
+            self.slots[slot][:n].copy_(packed)
             done = None
         self.work.put((slot, n, done))
+
+    def _frame(self, data):
+        """A VideoFrame in the encoder's layout from one packed frame, honouring each plane's row padding."""
+        frame = av.VideoFrame(self.width, self.height, self.layout)
+        offset = 0
+        for plane, (rows, size) in zip(frame.planes, self.planes):
+            view = np.frombuffer(plane, dtype=np.uint8).reshape(-1, plane.line_size)
+            view[:rows, :size] = data[offset:offset + rows * size].reshape(rows, size)
+            offset += rows * size
+        return frame
 
     def _encode(self):
         while (item := self.work.get()) is not None:
@@ -152,8 +230,8 @@ class Writer:
                 if done is not None:
                     done.synchronize()
                 if self.error is None:
-                    for frame in self.slots[slot][:n].numpy():
-                        self.container.mux(self.stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")))
+                    for data in self.slots[slot][:n].numpy():
+                        self.container.mux(self.stream.encode(self._frame(data)))
             except Exception as e:  # raised again in the node's thread by put() or close()
                 self.error = e
             self.free.put(slot)

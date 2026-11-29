@@ -17,7 +17,7 @@ from . import kvae as kvae_module
 from . import latent_upscaler as lu_module
 from . import pipeline
 from .loader import load_dit
-from .video_io import ENCODERS, ArrayFrames, FileFrames, Writer, pick_encoder
+from .video_io import ENCODERS, ArrayFrames, FileFrames, Writer, pick_encoder, pixel_format
 
 log = logging.getLogger("KandinskySR")
 SCALES = {"2x": 2.0, "2.25x": 2.25, "4x": 4.0}
@@ -134,13 +134,18 @@ class KandinskyVideoSRUpscale(io.ComfyNode):
                                tooltip="pixels: decode every tile and blend the frames, as the reference does. latent: blend "
                                        "the tiles' latents and decode the whole frame once: about 2x faster to decode, a "
                                        "little sharper where tiles overlap (kernels fast on a CUDA card)."),
+                io.Boolean.Input("ten_bit", default=True, advanced=True, optional=True,
+                                 tooltip="Encode HEVC NVENC as 10-bit (Main10): less banding. H.264 and x264 stay 8-bit."),
+                io.Int.Input("quality", default=0, min=0, max=51, advanced=True, optional=True,
+                             tooltip="Encoder quality level (NVENC cq / x264 crf); lower is better. 0 keeps each encoder's "
+                                     "default: HEVC NVENC 19, H.264 NVENC 17, x264 14."),
             ],
             outputs=[io.Video.Output(tooltip="The upscaled video, encoded to a file as it was stitched.")],
         )
 
     @classmethod
     def execute(cls, models, scale, seed, overlap=0.2, encoder="auto", fps=24.0, kernels="fast", stitch="pixels",
-                window_frames=361, video=None, images=None) -> io.NodeOutput:
+                window_frames=361, video=None, images=None, ten_bit=True, quality=0) -> io.NodeOutput:
         if (video is None) == (images is None):
             raise ValueError("Kandinsky Video SR Upscale needs a video or images connected, one of the two")
         if isinstance(video, InputImpl.VideoFromFile):
@@ -157,12 +162,14 @@ class KandinskyVideoSRUpscale(io.ComfyNode):
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         try:
-            return cls.run(models, source, scale, seed, overlap, encoder, kernels, stitch, window_frames, device, started)
+            return cls.run(models, source, scale, seed, overlap, encoder, kernels, stitch, window_frames, device, started,
+                           ten_bit, quality)
         finally:
             source.close()
 
     @classmethod
-    def run(cls, models, source, scale, seed, overlap, encoder, kernels, stitch, window_frames, device, started):
+    def run(cls, models, source, scale, seed, overlap, encoder, kernels, stitch, window_frames, device, started,
+            ten_bit=False, quality=0):
         """The clip a temporal window at a time: source frames are read as a window needs them, each window runs the
         whole pipeline, and the frames two windows share are cross-faded linearly before they are written."""
         indices, rate = pipeline.frame_plan(source.total, float(source.fps))
@@ -190,10 +197,12 @@ class KandinskyVideoSRUpscale(io.ComfyNode):
         span = window_frames if len(starts) > 1 else padded
         plan = pipeline.Plan(span, first.shape[1], first.shape[2], SCALES[scale], overlap)
         out_h, out_w = plan.out_size
-        chosen = pick_encoder(encoder, out_w, out_h, rate)
+        chosen = pick_encoder(encoder, out_w, out_h, rate, ten_bit)
         log.info("Kandinsky VSR: %d frames %dx%d -> %dx%d (%s), %d window(s) of %d frames, %d tiles of %dx%d, seed %d, "
-                 "kernels %s, stitch %s, encoder %s", count[0], first.shape[2], first.shape[1], out_w, out_h, scale,
-                 len(starts), span, len(plan.tiles), plan.tile[1], plan.tile[0], seed, kernels, stitch, chosen)
+                 "kernels %s, stitch %s, encoder %s%s", count[0], first.shape[2], first.shape[1], out_w, out_h, scale,
+                 len(starts), span, len(plan.tiles), plan.tile[1], plan.tile[0], seed, kernels, stitch, chosen,
+                 " (%s, BT.709%s)" % (pixel_format(ENCODERS[chosen][0], ten_bit) if chosen in ENCODERS else "?",
+                                      f", quality {quality}" if quality else ""))
         audio = source.audio
         if audio is not None:
             samples, sample_rate = audio
@@ -215,7 +224,7 @@ class KandinskyVideoSRUpscale(io.ComfyNode):
         timings, written, writer = {}, [0], None
         try:
             with comfy.model_management.cuda_device_context(device):
-                writer = Writer(path, out_w, out_h, rate, chosen, device, audio)
+                writer = Writer(path, out_w, out_h, rate, chosen, device, audio, ten_bit, quality)
 
                 def put(frames):
                     take = min(frames.shape[0], count[0] - written[0])
