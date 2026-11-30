@@ -19,6 +19,10 @@ ENCODERS = {
 }
 # the option each encoder takes its quality level from (lower = better)
 QUALITY_OPTION = {"hevc_nvenc": "cq", "h264_nvenc": "cq", "libx264": "crf"}
+# "default" keeps each encoder's preset above; p1 (fastest) .. p7 (best) are NVENC's, mapped to x264 speeds
+PRESETS = ["default", "p1", "p2", "p3", "p4", "p5", "p6", "p7"]
+X264_PRESETS = {"p1": "ultrafast", "p2": "superfast", "p3": "veryfast", "p4": "faster",
+                "p5": "fast", "p6": "medium", "p7": "slow"}
 
 
 def pixel_format(codec, ten_bit):
@@ -29,11 +33,14 @@ def pixel_format(codec, ten_bit):
     return "p010le" if ten_bit and codec == "hevc_nvenc" else "nv12"
 
 
-def encoder_options(codec, options, quality):
-    """The encoder's options, with its quality level replaced when quality > 0."""
+def encoder_options(codec, options, quality, preset="default"):
+    """The encoder's options, with its quality level replaced when quality > 0 and its preset replaced unless
+    preset is "default"."""
     options = dict(options)
     if quality > 0 and codec in QUALITY_OPTION:
         options[QUALITY_OPTION[codec]] = str(int(quality))
+    if preset != "default":
+        options["preset"] = X264_PRESETS[preset] if codec == "libx264" else preset
     return options
 
 
@@ -163,7 +170,8 @@ class Writer:
     CPU colour conversion runs; the stream is tagged BT.709. On CUDA the device-to-host copy runs on a side stream into
     a pinned slot and a thread encodes it, so neither holds up the next block."""
 
-    def __init__(self, path, width, height, fps, encoder, device, audio=None, ten_bit=False, quality=0, chunk=8, slots=3):
+    def __init__(self, path, width, height, fps, encoder, device, audio=None, ten_bit=False, quality=0, preset="default",
+                 chunk=8, slots=3):
         if width % 2 or height % 2:
             raise ValueError(f"Kandinsky VSR: 4:2:0 output needs an even size, got {width}x{height}")
         codec, options = ENCODERS[encoder]
@@ -172,7 +180,7 @@ class Writer:
         self.layout = pixel_format(codec, ten_bit)
         self.planes = plane_rows(self.layout, width, height)
         self.container = av.open(path, "w")
-        self.stream = self.container.add_stream(codec, rate=fps, options=encoder_options(codec, options, quality))
+        self.stream = self.container.add_stream(codec, rate=fps, options=encoder_options(codec, options, quality, preset))
         self.stream.width, self.stream.height, self.stream.pix_fmt = width, height, self.layout
         tag_bt709(self.stream.codec_context)
         # every stream before the first packet: the header is written then. audio = (samples [C, S] float32, rate)

@@ -17,7 +17,7 @@ from . import kvae as kvae_module
 from . import latent_upscaler as lu_module
 from . import pipeline
 from .loader import load_dit
-from .video_io import ENCODERS, ArrayFrames, FileFrames, Writer, pick_encoder, pixel_format
+from .video_io import ENCODERS, PRESETS, ArrayFrames, FileFrames, Writer, pick_encoder, pixel_format
 
 log = logging.getLogger("KandinskySR")
 SCALES = {"2x": 2.0, "2.25x": 2.25, "4x": 4.0}
@@ -139,13 +139,16 @@ class KandinskyVideoSRUpscale(io.ComfyNode):
                 io.Int.Input("quality", default=0, min=0, max=51, advanced=True, optional=True,
                              tooltip="Encoder quality level (NVENC cq / x264 crf); lower is better. 0 keeps each encoder's "
                                      "default: HEVC NVENC 19, H.264 NVENC 17, x264 14."),
+                io.Combo.Input("preset", options=PRESETS, default="default", advanced=True, optional=True,
+                               tooltip="Encoder speed/efficiency: NVENC p1 (fastest) .. p7 (best compression at the same "
+                                       "quality), mapped to x264 speeds on the CPU. default keeps NVENC p5 / x264 medium."),
             ],
             outputs=[io.Video.Output(tooltip="The upscaled video, encoded to a file as it was stitched.")],
         )
 
     @classmethod
     def execute(cls, models, scale, seed, overlap=0.2, encoder="auto", fps=24.0, kernels="fast", stitch="pixels",
-                window_frames=361, video=None, images=None, ten_bit=True, quality=0) -> io.NodeOutput:
+                window_frames=361, video=None, images=None, ten_bit=True, quality=0, preset="default") -> io.NodeOutput:
         if (video is None) == (images is None):
             raise ValueError("Kandinsky Video SR Upscale needs a video or images connected, one of the two")
         if isinstance(video, InputImpl.VideoFromFile):
@@ -163,13 +166,13 @@ class KandinskyVideoSRUpscale(io.ComfyNode):
             torch.cuda.reset_peak_memory_stats(device)
         try:
             return cls.run(models, source, scale, seed, overlap, encoder, kernels, stitch, window_frames, device, started,
-                           ten_bit, quality)
+                           ten_bit, quality, preset)
         finally:
             source.close()
 
     @classmethod
     def run(cls, models, source, scale, seed, overlap, encoder, kernels, stitch, window_frames, device, started,
-            ten_bit=False, quality=0):
+            ten_bit=False, quality=0, preset="default"):
         """The clip a temporal window at a time: source frames are read as a window needs them, each window runs the
         whole pipeline, and the frames two windows share are cross-faded linearly before they are written."""
         indices, rate = pipeline.frame_plan(source.total, float(source.fps))
@@ -201,8 +204,9 @@ class KandinskyVideoSRUpscale(io.ComfyNode):
         log.info("Kandinsky VSR: %d frames %dx%d -> %dx%d (%s), %d window(s) of %d frames, %d tiles of %dx%d, seed %d, "
                  "kernels %s, stitch %s, encoder %s%s", count[0], first.shape[2], first.shape[1], out_w, out_h, scale,
                  len(starts), span, len(plan.tiles), plan.tile[1], plan.tile[0], seed, kernels, stitch, chosen,
-                 " (%s, BT.709%s)" % (pixel_format(ENCODERS[chosen][0], ten_bit) if chosen in ENCODERS else "?",
-                                      f", quality {quality}" if quality else ""))
+                 " (%s, BT.709%s%s)" % (pixel_format(ENCODERS[chosen][0], ten_bit) if chosen in ENCODERS else "?",
+                                        f", quality {quality}" if quality else "",
+                                        f", preset {preset}" if preset != "default" else ""))
         audio = source.audio
         if audio is not None:
             samples, sample_rate = audio
@@ -224,7 +228,7 @@ class KandinskyVideoSRUpscale(io.ComfyNode):
         timings, written, writer = {}, [0], None
         try:
             with comfy.model_management.cuda_device_context(device):
-                writer = Writer(path, out_w, out_h, rate, chosen, device, audio, ten_bit, quality)
+                writer = Writer(path, out_w, out_h, rate, chosen, device, audio, ten_bit, quality, preset)
 
                 def put(frames):
                     take = min(frames.shape[0], count[0] - written[0])
